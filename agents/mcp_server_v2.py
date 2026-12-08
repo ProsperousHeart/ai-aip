@@ -68,11 +68,37 @@ TRANSIENT_CODES = {429, 500, 502, 503, 504}  # HTTP codes worth retrying
 # ╔══════════════════════════════════════════════════════════════════╗
 # ║ 3.  MCP Server initialization and tool definitions               ║
 # ╚══════════════════════════════════════════════════════════════════╝
+mcp = FastMCP("WeatherServer")
 
 # ─── Weather Tool ────────────────────────────────────────────────────
 
 @mcp.tool
 def get_weather(lat: float, lon: float) -> dict:
+    """
+    Fetch **current weather** from Open-Meteo and return a concise dict.
+
+    Retry policy
+    ------------
+    * Up to MAX_RETRIES total attempts with fresh connections.
+    * Retries on network errors **or** HTTP 429/5xx.
+    * Exponential back-off (1.5 s, 2.25 s, …).
+    * Each retry uses a new session to avoid connection pool issues.
+
+    Parameters
+    ----------
+    lat, lon : float
+        Geographic coordinates in decimal degrees.
+
+    Returns
+    -------
+    dict
+        {
+            "temperature_c": <float °C>,
+            "code":        <int WMO weathercode>,
+            "conditions":  <friendly description>,
+            "error":       <error message if request failed>
+        }
+    """
     url = (
         "https://api.open-meteo.com/v1/forecast"
         f"?latitude={lat}&longitude={lon}&current_weather=true"
@@ -227,3 +253,9 @@ def geocode_location(name: str) -> dict:
 if __name__ == "__main__":
     # Start HTTP server using FastAPI + Uvicorn
     # Clients connect to: http://127.0.0.1:8000/mcp/
+    mcp.run(
+        transport="http",
+        host="127.0.0.1",
+        port=8000,
+        path="/mcp/",
+    )

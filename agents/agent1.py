@@ -25,6 +25,39 @@ WEATHER_CODES = {
 }
 
 # ── 2. Tools ───────────────────────────────────────────────────────────────
+def geocode_location(name: str) -> dict:
+    """
+    Look up coordinates for a place name via Open-Meteo's geocoding API.
+        On success: {"name": str, "lat": float, "lon": float, "country": str}
+        On failure: {"error": "Location '<name>' not found"}
+    """
+    url = (
+        "https://geocoding-api.open-meteo.com/v1/search"
+        f"?name={name}&count=1&language=en&format=json"
+    )
+    # Retry up to 3 times, like get_weather
+    max_retries = 3
+    for attempt in range(max_retries):
+        try:
+            r = requests.get(url, timeout=15)
+            r.raise_for_status()
+            results = r.json().get("results")
+            break
+        except (requests.Timeout, requests.ConnectionError):
+            if attempt == max_retries - 1:
+                raise  # Re-raise on final attempt
+            print(f"  ⚠️  Retry {attempt + 1}/{max_retries - 1} after timeout...")
+            time.sleep(2)  # Wait 2 seconds before retrying
+    if not results:
+        return {"error": f"Location '{name}' not found"}
+    top = results[0]
+    return {
+        "name":    top["name"],
+        "lat":     top["latitude"],
+        "lon":     top["longitude"],
+        "country": top.get("country", ""),
+    }
+
 def get_weather(lat: float, lon: float) -> dict:
     """
     Return today's forecast:
@@ -56,26 +89,99 @@ def get_weather(lat: float, lon: float) -> dict:
             time.sleep(2)  # Wait 2 seconds before retrying
 
 # ── 3. Tool registry ────────────────────────────────────────────────────────
-
+TOOLS = {
+    "geocode_location": geocode_location,
+    "get_weather":      get_weather,
+}
 
 # ── 4. LLM client ───────────────────────────────────────────────────────────
 llm = ChatOllama(model="llama3.2", temperature=0.0)
 
 # ── 5. System prompt ────────────────────────────────────────────────────────
 SYSTEM = textwrap.dedent("""
-You are a weather agent with one tool:
+You are a weather agent with two tools:
 
+geocode_location(name:str)
+    → {"name": str, "lat": float, "lon": float, "country": str}
+      or {"error": str} when the location does not exist
+    Use this FIRST to convert a place name into coordinates.
+    Do NOT guess coordinates yourself.
+
+get_weather(lat:float, lon:float)
+    → {"high": float, "low": float, "conditions": str}
+    Returns today's weather forecast with temperatures in Celsius.
+    Only call this AFTER geocode_location returns valid coordinates.
+
+You MUST follow this exact format. Do NOT add extra text or explanations.
+
+To use a tool, output EXACTLY this format:
+Thought: <your reasoning>
+Action: <tool_name>
+Args: <json object of arguments>
+
+Example (step 1 — geocode):
+Thought: I need coordinates for London before I can get the weather.
+Action: geocode_location
+Args: {"name": "London"}
+
+Example (step 2 — weather, after receiving the geocode observation):
+Thought: I have London's coordinates, now I can fetch the weather.
+Action: get_weather
+Args: {"lat": 51.5074, "lon": -0.1278}
+
+When you have the information needed to answer, output:
+Thought: <your reasoning>
+Final: <complete natural language answer - NO Thought/Action/Args format here>
+
+Example of Final (success):
+Thought: I now have the weather data for London.
+Final: Today in London will be Slight rain showers with a high of 12.7°C and a low of 8.6°C.
+
+Example of Final (location not found):
+Thought: geocode_location returned an error, so this is not a real place.
+Final: I can't get weather for 'Atlantis' — it does not appear to be a real location.
+
+CRITICAL RULES:
+1. Follow the format EXACTLY - every response must start with "Thought:"
+2. NEVER make up or hallucinate tool results or coordinates
+3. After outputting Action/Args, STOP and wait for Observation
+4. Only proceed after you receive the actual Observation
+5. If geocode_location returns an "error" field, do NOT call get_weather —
+   go straight to a Final that tells the user the location was not found
+6. After "Final:" output ONLY plain text - do NOT use Thought/Action/Args format
 """).strip()
 
 # ── 6. TAO run helper ───────────────────────────────────────────────────────
 def run(question: str) -> str:
-   
+    """Execute the TAO loop, letting the AI decide which tools to call."""
+    messages = [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user",   "content": question},
+    ]
 
     print("\n--- Thought → Action → Observation loop ---\n")
 
     max_iterations = 5  # Safety limit
+    tool_calls = 0      # how many tools actually ran
     for i in range(max_iterations):
- 
+        # Get AI's next step
+        reply = llm.invoke(messages)
+        response = reply.content.strip()
+
+        # Keep only the first tool call - anything after its Args line
+        # (a made-up Observation or Final) is the model guessing.
+        if "Action:" in response and "Args:" in response:
+            args_end = response.find("\n", response.find("Args:"))
+            if args_end != -1:
+                response = response[:args_end]
+        print(response + "\n")
+
+        # A Final before any tool ran is a guess - send it back
+        if "Final:" in response and tool_calls == 0:
+            print("⚠️  Final answer before any tool call - asking for geocode_location first\n")
+            messages.append({"role": "assistant", "content": response})
+            messages.append({"role": "user", "content": "Observation: no tool has been called yet. Call geocode_location first."})
+            continue
 
         # Check if AI is done
         if "Final:" in response:
@@ -91,6 +197,8 @@ def run(question: str) -> str:
                 args_text = response.split("Args:")[1].split("\n")[0].strip()
 
                 # Get the tool function
+                tool_name = action_line
+                tool_func = TOOLS.get(tool_name)
 
                 if tool_func is None:
                     print(f"⚠️  Unknown tool: '{tool_name}'\n")
@@ -98,11 +206,14 @@ def run(question: str) -> str:
                     break
 
                 # Parse arguments and call the tool
-
+                args = json.loads(args_text)
+                observation = tool_func(**args)
+                tool_calls += 1
                 print(f"Observation: {observation}\n")
 
                 # Add to conversation history
-
+                messages.append({"role": "assistant", "content": response})
+                messages.append({"role": "user", "content": f"Observation: {observation}"})
             except json.JSONDecodeError as e:
                 print(f"⚠️  Failed to parse Args as JSON: {e}\n")
                 print(f"Args text was: {args_text}\n")
